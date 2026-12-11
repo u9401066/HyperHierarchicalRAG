@@ -1,0 +1,61 @@
+#!/bin/sh
+# Local offline pre-commit verification replacing remote GitHub Actions CI.
+# Activate with: git config --local core.hooksPath .githooks
+set -e
+
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+
+if [ -x "$ROOT/.venv/bin/python" ]; then
+    PY="$ROOT/.venv/bin/python"
+    RUFF="$ROOT/.venv/bin/ruff"
+    MYPY="$ROOT/.venv/bin/mypy"
+    PYTEST="$ROOT/.venv/bin/pytest"
+elif [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
+    PY="$ROOT/.venv/Scripts/python.exe"
+    RUFF="$ROOT/.venv/Scripts/ruff.exe"
+    MYPY="$ROOT/.venv/Scripts/mypy.exe"
+    PYTEST="$ROOT/.venv/Scripts/pytest.exe"
+else
+    PY="python3"
+    RUFF="ruff"
+    MYPY="mypy"
+    PYTEST="pytest"
+fi
+
+echo "[pre-commit] 1/6 Validate pyproject.toml & JSON plugin manifests"
+"$PY" -c "
+import json, tomllib
+from pathlib import Path
+tomllib.load(open('pyproject.toml', 'rb'))
+for p in ['.mcp.json', '.claude-plugin/plugin.json', '.vscode/mcp.json']:
+    if Path(p).exists():
+        json.loads(Path(p).read_text(encoding='utf-8'))
+print('[OK] pyproject.toml and JSON plugin manifests valid')
+"
+
+echo "[pre-commit] 2/6 Ruff lint check"
+"$RUFF" check src/ tests/ examples/medical_four_arm_benchmark.py scripts/check_ddd_deps.py scripts/check_skills.py
+
+echo "[pre-commit] 3/6 DDD dependency boundary check"
+"$PY" scripts/check_ddd_deps.py
+
+echo "[pre-commit] 4/6 Agent Skills SKILL.md check"
+"$PY" scripts/check_skills.py
+
+echo "[pre-commit] 5/6 MyPy type check"
+"$MYPY" --ignore-missing-imports \
+    src/hyperhierarchical_rag/engine.py \
+    src/hyperhierarchical_rag/mcp_server.py \
+    src/hyperhierarchical_rag/cli.py \
+    src/hyperhierarchical_rag/config.py \
+    src/hyperhierarchical_rag/Infrastructure/embedding/ \
+    src/hyperhierarchical_rag/Infrastructure/extraction/ \
+    src/hyperhierarchical_rag/Infrastructure/calibration/ \
+    src/hyperhierarchical_rag/Infrastructure/persistence/sqlite_repository.py \
+    src/hyperhierarchical_rag/Domain/entities/
+
+echo "[pre-commit] 6/6 Pytest verification"
+"$PYTEST" -q tests/
+
+echo "[pre-commit] All local verification checks passed!"

@@ -17,7 +17,7 @@ MCP MODE: Supports multi-user with automatic storage backend detection
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -27,7 +27,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-class StorageMode(str, Enum):
+class StorageMode(StrEnum):
     """Storage backend mode for different deployment scenarios."""
 
     LOCAL = "local"  # JSON + NanoVectorDB + NetworkX (single user)
@@ -113,9 +113,9 @@ def get_ollama_embed_func(host: str, model: str = "bge-m3:latest") -> Callable:
 
 @dataclass
 class LLMConfig:
-    """LLM configuration."""
+    """LLM configuration (defaults to 'none' for Retrieval-First Agent Plugin mode)."""
 
-    provider: Literal["openai", "ollama", "azure"] = "openai"
+    provider: Literal["none", "openai", "ollama", "azure"] = "none"
     model: str = "gpt-4o-mini"
     api_key: str | None = field(default_factory=lambda: os.getenv("OPENAI_API_KEY"))
     api_base: str | None = field(default_factory=lambda: os.getenv("OPENAI_API_BASE"))
@@ -151,11 +151,11 @@ class LLMConfig:
 
 @dataclass
 class EmbeddingConfig:
-    """Embedding model configuration."""
+    """Embedding model configuration (defaults to zero-dependency 'local' bilingual embedder)."""
 
-    provider: Literal["openai", "sentence-transformers", "ollama"] = "openai"
-    model: str = "text-embedding-3-small"
-    dimension: int = 1536
+    provider: Literal["local", "openai", "sentence-transformers", "ollama"] = "local"
+    model: str = "bilingual-hash-v2"
+    dimension: int = 256
 
     # Sentence Transformers settings
     st_model: str = "all-MiniLM-L6-v2"
@@ -378,34 +378,52 @@ class HyperHierarchicalConfig:
     enable_memory_evolution: bool = True
     enable_visualization: bool = True
 
-    # Query settings
-    default_top_k: int = 10
+    # Query & v2 settings
+    default_top_k: int = 8
     max_hypergraph_hops: int = 2
+    db_path: str = "data/hypergraph/hypergraph.db"
+    calibration_dir: str = "data/calibration"
 
     @classmethod
     def from_env(cls) -> "HyperHierarchicalConfig":
-        """Load configuration from environment variables."""
+        """Load configuration from environment variables (zero-config local-first by default)."""
         config = cls()
 
-        # Override from env with type checking
-        llm_provider = os.getenv("LLM_PROVIDER")
-        if llm_provider in ("openai", "ollama", "azure"):
-            config.llm.provider = llm_provider  # type: ignore
+        llm_provider = os.getenv("LLM_PROVIDER", "none").lower()
+        if llm_provider in ("none", "openai", "ollama", "azure"):
+            config.llm.provider = llm_provider  # type: ignore[assignment]
 
         llm_model = os.getenv("LLM_MODEL")
         if llm_model:
             config.llm.model = llm_model
 
-        embed_provider = os.getenv("EMBEDDING_PROVIDER")
-        if embed_provider in ("openai", "sentence-transformers", "ollama"):
-            config.embedding.provider = embed_provider  # type: ignore
+        embed_provider = os.getenv("EMBEDDING_PROVIDER", "local").lower()
+        if embed_provider in ("local", "openai", "sentence-transformers", "ollama"):
+            config.embedding.provider = embed_provider  # type: ignore[assignment]
+
+        embed_model = os.getenv("EMBEDDING_MODEL")
+        if embed_model:
+            config.embedding.model = embed_model
+
+        embed_dim = os.getenv("EMBEDDING_DIM")
+        if embed_dim and embed_dim.isdigit():
+            config.embedding.dimension = int(embed_dim)
+
+        db_path = os.getenv("HYPER_RAG_DB_PATH") or os.getenv("SQLITE_DB_PATH")
+        if db_path:
+            config.db_path = db_path
+        elif os.getenv("WORKING_DIR"):
+            config.db_path = str(Path(os.environ["WORKING_DIR"]) / "hypergraph.db")
+
+        cal_dir = os.getenv("HYPER_RAG_CALIBRATION_DIR")
+        if cal_dir:
+            config.calibration_dir = cal_dir
+        elif os.getenv("WORKING_DIR"):
+            config.calibration_dir = str(Path(os.environ["WORKING_DIR"]) / "calibration")
 
         # Auto-detect storage mode
         config.storage = StorageConfig.auto_detect()
-
-        # Ensure directories exist
         config.storage.ensure_dirs()
-
         return config
 
     def validate(self) -> dict[str, Any]:

@@ -12,7 +12,6 @@ References:
 import hashlib
 from dataclasses import dataclass, field
 from enum import Enum
-from uuid import uuid4
 
 
 class NodeLevel(Enum):
@@ -48,17 +47,21 @@ class HyperNode:
     keywords: list[str] = field(default_factory=list)
     embedding: list[float] | None = None
     source_id: str | None = None
-    id: str = field(default_factory=lambda: str(uuid4()))
+    id: str = ""
+    encoder_fingerprint: str | None = None
+    valid_from: str | None = None
+    valid_until: str | None = None
+    access_count: int = 0
 
     def __post_init__(self) -> None:
-        """Generate ID from name hash if not provided."""
-        if self.id == str(uuid4()):  # Default was used
+        """Generate deterministic ID from normalized entity name if not explicitly provided."""
+        if not self.id:
             self.id = self._generate_id(self.name)
 
     @staticmethod
     def _generate_id(name: str) -> str:
         """Generate a deterministic ID from the entity name."""
-        return hashlib.sha256(name.encode()).hexdigest()[:16]
+        return hashlib.sha256(name.strip().lower().encode("utf-8")).hexdigest()[:16]
 
     def add_keyword(self, keyword: str) -> None:
         """Add a keyword for indexing."""

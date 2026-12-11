@@ -9,7 +9,7 @@ Skills 完整性檢查腳本
 import sys
 from pathlib import Path
 
-SKILLS_DIR = Path(".claude/skills")
+SKILLS_DIRS = [Path(".claude/skills"), Path("skills")]
 REQUIRED_SECTIONS = ["觸發", "流程", "輸出"]  # 至少提到其中之一
 REQUIRED_FILES = ["SKILL.md"]
 
@@ -19,56 +19,52 @@ ICON_WARN = "[WARN]"
 ICON_OK = "[OK]"
 
 
-def check_skills() -> list[str]:
+def check_skills() -> tuple[list[str], int]:
     """檢查所有 skills 的完整性。"""
     errors: list[str] = []
+    skill_count = 0
 
-    if not SKILLS_DIR.exists():
-        errors.append(f"{ICON_FAIL} Skills directory not found: {SKILLS_DIR}")
-        return errors
+    existing_dirs = [d for d in SKILLS_DIRS if d.exists()]
+    if not existing_dirs:
+        errors.append(f"{ICON_FAIL} No skills directory found: {SKILLS_DIRS}")
+        return errors, 0
 
-    skill_dirs = [d for d in SKILLS_DIR.iterdir() if d.is_dir()]
+    for root_dir in existing_dirs:
+        skill_dirs = [d for d in root_dir.iterdir() if d.is_dir()]
+        for skill_dir in sorted(skill_dirs):
+            skill_count += 1
+            skill_name = f"{root_dir}/{skill_dir.name}"
 
-    if not skill_dirs:
-        errors.append(f"{ICON_WARN} No skill directories found: {SKILLS_DIR}")
-        return errors
+            skill_md = skill_dir / "SKILL.md"
+            if not skill_md.exists():
+                errors.append(f"{ICON_FAIL} {skill_name}: 缺少 SKILL.md")
+                continue
 
-    for skill_dir in sorted(skill_dirs):
-        skill_name = skill_dir.name
+            content = skill_md.read_text(encoding="utf-8")
+            if len(content.strip()) < 50:
+                errors.append(f"{ICON_WARN} {skill_name}: SKILL.md 內容過短 ({len(content)} chars)")
 
-        # 檢查 SKILL.md 存在
-        skill_md = skill_dir / "SKILL.md"
-        if not skill_md.exists():
-            errors.append(f"{ICON_FAIL} {skill_name}: 缺少 SKILL.md")
-            continue
+            has_heading = content.startswith("#") or content.startswith("---")
+            if not has_heading:
+                errors.append(
+                    f"{ICON_WARN} {skill_name}: SKILL.md 應以 # 標題或 --- frontmatter 開頭"
+                )
 
-        # 檢查 SKILL.md 非空且有基本內容
-        content = skill_md.read_text(encoding="utf-8")
-        if len(content.strip()) < 50:
-            errors.append(f"{ICON_WARN} {skill_name}: SKILL.md 內容過短 ({len(content)} chars)")
-
-        # 檢查是否有標題（支援 YAML frontmatter 格式）
-        has_heading = content.startswith("#") or content.startswith("---")
-        if not has_heading:
-            errors.append(f"{ICON_WARN} {skill_name}: SKILL.md 應以 # 標題或 --- frontmatter 開頭")
-
-    return errors
+    return errors, skill_count
 
 
 def main() -> int:
     """主程式。"""
-    errors = check_skills()
+    errors, skill_count = check_skills()
 
     if errors:
         print("Skills check found issues:")
         for err in errors:
             print(f"  {err}")
-        # 只有 ❌ 才算失敗
         critical = [e for e in errors if e.startswith(ICON_FAIL)]
         if critical:
             return 1
 
-    skill_count = len(list(SKILLS_DIR.iterdir())) if SKILLS_DIR.exists() else 0
     print(f"{ICON_OK} Skills check passed ({skill_count} skills)")
     return 0
 

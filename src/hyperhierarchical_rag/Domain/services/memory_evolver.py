@@ -479,9 +479,12 @@ class EnhancedMemoryEvolver(MemoryEvolver):
                 )
                 self._memory_points.append(point)
 
-            # Also load subquery history
-            history = await self._persistence_repo.load_subquery_history()
-            self._history_subqueries = history
+            # Also load subquery history (with session_id for SQLiteUnifiedRepository)
+            try:
+                history = await self._persistence_repo.load_subquery_history("default")
+            except TypeError:
+                history = await self._persistence_repo.load_subquery_history()
+            self._history_subqueries = [history] if history and isinstance(history[0], str) else history
 
             logger.info(f"Loaded {len(self._memory_points)} memory points from persistence")
             return len(self._memory_points)
@@ -566,7 +569,10 @@ class EnhancedMemoryEvolver(MemoryEvolver):
 
         # Save subquery history
         if persist and self._persistence_repo:
-            await self._persistence_repo.save_subquery_history(subqueries)
+            try:
+                await self._persistence_repo.save_subquery_history("default", subqueries)
+            except TypeError:
+                await self._persistence_repo.save_subquery_history(subqueries)
 
         # Optionally sync with external KG
         if self.kg_adapter is not None:
@@ -744,12 +750,29 @@ class EnhancedMemoryEvolver(MemoryEvolver):
 
     async def _get_neighbors_from_kg(self, entity_name: str) -> list[dict[str, Any]]:
         """Get neighbor entities from knowledge graph."""
-        # This would call LightRAG's KG if available
         if self.kg_adapter is None:
             return []
 
         try:
-            # Assuming kg_adapter has a get_neighbors method
+            if hasattr(self.kg_adapter, "get_neighbor_nodes"):
+                names = await self.kg_adapter.get_neighbor_nodes(entity_name)
+                neighbors: list[dict[str, Any]] = []
+                for name in names:
+                    if isinstance(name, dict):
+                        neighbors.append(name)
+                    else:
+                        info = (
+                            await self.kg_adapter.get_node(str(name))
+                            if hasattr(self.kg_adapter, "get_node")
+                            else None
+                        )
+                        neighbors.append(
+                            {
+                                "name": str(name),
+                                "description": (info or {}).get("description", ""),
+                            }
+                        )
+                return neighbors
             if hasattr(self.kg_adapter, "get_neighbors"):
                 res = await self.kg_adapter.get_neighbors(entity_name)
                 return res if isinstance(res, list) else []

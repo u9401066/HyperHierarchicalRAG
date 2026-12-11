@@ -44,8 +44,10 @@ env/
 *.swo
 *~
 
-# Testing
+# Testing & Lint Caches
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 .tox/

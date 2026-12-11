@@ -46,6 +46,10 @@ class InMemoryHypergraphRepository(IHypergraphRepository):
         self._edges: dict[str, HyperEdge] = {}
         self._keyword_index: dict[str, set[str]] = {}  # keyword -> node_ids
         self._node_to_edges: dict[str, set[str]] = {}  # node_id -> edge_ids
+        self._chunks: dict[str, dict[str, Any]] = {}
+        self._memory_points: dict[int, dict[str, Any]] = {}
+        self._next_memory_id: int = 1
+        self._subquery_history: dict[str, list[str]] = {}
         self._persist_path = Path(persist_path) if persist_path else None
 
         # Load from disk if exists
@@ -333,3 +337,59 @@ class InMemoryHypergraphRepository(IHypergraphRepository):
             logger.info(f"Loaded {len(self._nodes)} nodes, {len(self._edges)} edges from disk")
         except Exception as e:
             logger.error(f"Failed to load from disk: {e}")
+
+    # ==================== Chunk / Memory / Session Operations ====================
+
+    async def upsert_chunk(
+        self,
+        chunk_id: str,
+        content: str,
+        metadata: dict[str, Any] | None = None,
+        source_id: str | None = None,
+    ) -> None:
+        self._chunks[chunk_id] = {
+            "id": chunk_id,
+            "content": content,
+            "metadata": dict(metadata or {}),
+            "source_id": source_id,
+        }
+
+    async def get_chunk(self, chunk_id: str) -> dict[str, Any] | None:
+        return self._chunks.get(chunk_id)
+
+    async def save_memory_point(
+        self, involved_objects: list[str], description: str, source_query: str | None = None
+    ) -> int:
+        mem_id = self._next_memory_id
+        self._next_memory_id += 1
+        self._memory_points[mem_id] = {
+            "id": mem_id,
+            "involved_objects": list(involved_objects),
+            "description": description,
+            "source_query": source_query,
+        }
+        return mem_id
+
+    async def load_all_memory_points(self) -> list[dict[str, Any]]:
+        return [self._memory_points[k] for k in sorted(self._memory_points)]
+
+    async def delete_memory_point(self, memory_id: int) -> bool:
+        return self._memory_points.pop(memory_id, None) is not None
+
+    async def clear_memory_points(self) -> None:
+        self._memory_points.clear()
+
+    async def save_subquery_history(self, session_id: str, subqueries: list[str]) -> None:
+        self._subquery_history[session_id] = list(subqueries)
+
+    async def load_subquery_history(self, session_id: str) -> list[str]:
+        return list(self._subquery_history.get(session_id, []))
+
+    async def clear_all(self) -> None:
+        self._nodes.clear()
+        self._edges.clear()
+        self._keyword_index.clear()
+        self._node_to_edges.clear()
+        self._chunks.clear()
+        self._memory_points.clear()
+        self._subquery_history.clear()

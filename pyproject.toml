@@ -1,35 +1,28 @@
 [project]
 name = "hyperhierarchical-rag"
-version = "0.7.1"
-description = "A novel RAG system combining Hypergraph Memory with Hierarchical Retrieval, exposed as MCP tools"
+version = "2.0.0"
+description = "Retrieval-First 4-Tier Cognitive Memory & Calibrated Hypergraph Agent Plugin (MCP + Skill + CLI)"
 authors = [
     {name = "u9401066", email = "u9401066@gap.kmu.edu.tw"}
 ]
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    # === 核心 RAG 依賴 (from external/) ===
-    # 安裝方式:
-    #   uv pip install -e ./external/LightRAG
-    #   (HGMem 核心邏輯已整合到 Domain 層)
-    # === MCP Server 依賴 ===
+    # === MCP Server & Agent Plugin ===
     "mcp>=1.0.0",
     "fastmcp>=0.1.0",
-    # === Vector Database ===
-    "numpy>=1.24.0,<2.0.0",
-    # faiss-cpu: LightRAG 內建 VDB，不需要額外安裝
-    # === Graph Processing ===
+    # === Vector, Graph & Numerics ===
+    "numpy>=1.26.0,<3.0.0",
     "networkx>=3.0",
-    # === NLP & Embeddings ===
+    # === Optional LLM / Embedding Clients ===
     "openai>=1.0.0",
-    # sentence-transformers: LightRAG 有 ollama_embed()，不需額外安裝
+    "ollama>=0.6.1",
     # === Utilities ===
     "pydantic>=2.0.0",
     "python-dotenv>=1.0.0",
     "tiktoken",
     "tenacity",
     "aiohttp",
-    "ollama>=0.6.1",
 ]
 
 [project.optional-dependencies]
@@ -43,9 +36,10 @@ dev = [
     "bandit>=1.7.0",
 ]
 
-# MCP Server 入口點
+# MCP Server & CLI entrypoints
 [project.scripts]
 hyperhierarchical-rag = "hyperhierarchical_rag.mcp_server:main"
+hyper-rag = "hyperhierarchical_rag.cli:main"
 
 [build-system]
 requires = ["hatchling"]

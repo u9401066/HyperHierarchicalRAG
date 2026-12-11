@@ -1,0 +1,12 @@
+{
+  "name": "hyperhierarchical-rag",
+  "version": "2.0.0",
+  "description": "Retrieval-First 4-Tier Cognitive Memory & GeoEmerge-Calibrated Hypergraph RAG Plugin (MCP Server + Agent Skill)",
+  "author": {
+    "name": "u9401066"
+  },
+  "mcpServers": "./.mcp.json",
+  "skills": [
+    "./skills/hyperhierarchical-rag"
+  ]
+}

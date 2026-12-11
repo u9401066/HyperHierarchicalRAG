@@ -39,6 +39,9 @@ class HyperEdge:
     evolve_count: int = 0
     source_id: str | None = None
     id: str = field(default_factory=lambda: str(uuid4()))
+    valid_from: str | None = None
+    valid_until: str | None = None
+    confidence: float = 1.0
 
     def __post_init__(self) -> None:
         """Ensure node_ids is a set."""

@@ -5,6 +5,36 @@
 格式基於 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.0.0/)，
 專案遵循 [語義化版本](https://semver.org/lang/zh-TW/)。
 
+## [2.0.0] - 2026-12-11
+
+### Added
+
+- **四層認知記憶架構（4-Tier Cognitive Memory）**
+  - **L0 Episodic Memory**：統一 SQLite WAL + FTS5 中英雙語 BM25 + 綁定 `encoder_fingerprint` 的 dense 向量儲存 + 雙時間軸有效窗（`valid_from`/`valid_until`）與存取強化。
+  - **L1 Semantic Hypergraph Memory**：真正跨不交超邊的多跳 BFS ＋ 雙分超圖 Personalized PageRank（`expand_hypergraph_multihop`），加上自包含中英雙層實體/超邊抽取器（`HeuristicHypergraphExtractor` + 可選 `LLMHypergraphExtractor`）。
+  - **L2 Working & Consolidated Memory**：Session 隔離記憶點與 `consolidate_memories()`（重複合併、雙時間軸衝突 `superseded_by` 覆寫、工作記憶衰減與淘汰、高確信度 n-ary 事實自動升格至 L1）。
+  - **L3 Parametric Calibration Bridge**：整合 `GeoEmerge-RAG` v0.2.0 `src.calibration` SDK，以零重算索引的候選精排與層級路由校準（`rerank`/`level_local`/`level_global`），含 Fail-Closed 保護閥與一鍵回滾。
+- **現代化外部 Agent Plugin 封裝**
+  - MCP Server v2.0（相容 MCP SDK v2 `MCPServer` 與 v1 `FastMCP`）：收斂為 10 個高信噪比正交工具 ＋ 3 個 MCP Resources，預設 **Retrieval-First** 模式，支援 `stdio` 與 `streamable-http`。
+  - 標準 Agent Skill（`skills/hyperhierarchical-rag/SKILL.md`）、Claude Code Plugin Manifest（`.claude-plugin/plugin.json`）、通用 `.mcp.json`、更新 `.vscode/mcp.json` 與統一 CLI（`hyper-rag`）。
+- **醫療領域實例與跨 Repo 端到端測試**
+  - `examples/medical_four_arm_benchmark.py`：10 專科群組醫療四臂消融基準與臨床指引雙時間軸鞏固示範。
+  - `tests/test_v2_four_tier_plugin.py`：零 mock 端到端與跨 Repo L3 校準測試。
+- **本機離線 Pre-commit Hook**：`.githooks/pre-commit` 取代遠端 GitHub Actions CI。
+
+### Fixed
+
+- 修正 `HyperNode.__post_init__` 確定性雜湊 ID 永不觸發的 Bug。
+- 修正 `InMemoryHypergraphRepository` 缺少 9 個抽象方法導致無法實例化的問題。
+- 修正 `EnhancedMemoryEvolver` 呼叫 `load_subquery_history`/`save_subquery_history` 缺少 `session_id` 與 `get_neighbors` 方法名不一致的問題。
+- 修正 `clear_memory` 未持久刪除 SQLite 記憶點的問題。
+- 修正 `visualize_graph` 讀取空白舊版 `MemoryManager` 的問題，改為直接渲染即時 SQLite 超圖。
+
+### Changed
+
+- 解除對缺失 `.gitmodules` 之 `external/LightRAG` 的硬依賴，改為零外部資料庫開箱即用的自包含引擎。
+- 更新 `pyproject.toml` 支援 `numpy>=1.26,<3.0` 與 `hyper-rag` CLI 入口。
+
 ## [0.7.1] - 2026-02-15
 
 ### Added

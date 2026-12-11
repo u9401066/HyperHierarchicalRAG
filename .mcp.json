@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "hyperhierarchical-rag": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${CLAUDE_PLUGIN_ROOT:-.}",
+        "hyperhierarchical-rag",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "EMBEDDING_PROVIDER": "local",
+        "LLM_PROVIDER": "none",
+        "HYPER_RAG_DB_PATH": "data/hypergraph/hypergraph.db",
+        "HYPER_RAG_CALIBRATION_DIR": "data/calibration"
+      }
+    }
+  }
+}
