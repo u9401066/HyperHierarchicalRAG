@@ -1,17 +1,17 @@
-"""Medical-Domain 4-Arm Ablation Benchmark & 4-Tier Cognitive Memory Demo.
+"""Medical-Domain Adaptive Multi-Hop & 4-Arm Ablation Benchmark (v2.1.0).
 
-Demonstrates HyperHierarchicalRAG v2.0 + GeoEmerge-RAG L3 Calibration SDK on a
-reproducible biomedical corpus (12 clinical specialties, multi-hop pharmacology
-chains, RCT efficacy vs observational distractors, and bi-temporal guideline updates).
-
-Evaluates the 2x2 factorial ablation:
-  - Arm 0 (Base):       L0 BM25 + Dense only (mode="naive", use_calibration=False)
-  - Arm 1 (Hypergraph): L0 + L1 Multi-Hop Hypergraph PPR (mode="hybrid", use_calibration=False)
-  - Arm 2 (Calibrated): L0 + L3 GeoEmerge Nullspace Calibration (mode="naive", use_calibration=True)
-  - Arm 3 (Combined):   L0 + L1 Hypergraph PPR + L3 GeoEmerge Calibration (mode="hybrid", use_calibration=True)
+Demonstrates HyperHierarchicalRAG v2.1.0 + GeoEmerge-RAG v0.3.0 across realistic
+clinical graph complexity regimes:
+  1. 4-hop deep mechanistic pharmacology cascades (proves adaptive dynamic multi-hop
+     beats static fixed max_hops=2!).
+  2. 2-hop drug -> pathway -> endpoint chains.
+  3. Super-hub degree explosion (high-branching clinical hub guarded by adaptive pruning).
+  4. RCT efficacy vs high-lexical-overlap administrative distractors (L3 GeoEmerge calibration).
+  5. Unrelated clinical specialty anchors (Nullspace protection bank — zero degradation).
+  6. Bi-temporal clinical guideline consolidation (L2 -> L1 conflict superseding).
 
 Usage:
-    uv run python examples/medical_four_arm_benchmark.py
+    python examples/medical_four_arm_benchmark.py
 """
 
 from __future__ import annotations
@@ -30,18 +30,28 @@ from hyperhierarchical_rag import RAGEngine
 class MedicalCase:
     case_id: str
     specialty: str
-    category: str  # "multihop_pathway" | "rct_calibration" | "combined"
+    category: str  # "deep_4hop" | "multihop_2hop" | "rct_calibration" | "anchor_protection"
     query: str
     gold_doc_id: str
+    expected_target_entity: str | None = None
 
 
-# Realistic clinical & pharmacology documents across specialties
 MEDICAL_CORPUS: list[tuple[str, str, str]] = [
-    # --- Multi-hop pharmacology chains (Drug -> Pathway -> Clinical Endpoint) ---
+    # --- 4-hop deep mechanistic cascades ---
     (
-        "cardio_sglt2_mech",
+        "cardio_sglt2_step1",
         "2025-01-10T00:00:00+00:00",
-        "# Cardiology Pharmacology\nEmpagliflozin activates TubuloglomerularFeedback and reduces intraglomerular pressure.",
+        "# Cardiology Pharmacology\nEmpagliflozin inhibits NHE3Transporter in proximal renal tubules.",
+    ),
+    (
+        "cardio_sglt2_step2",
+        "2025-01-11T00:00:00+00:00",
+        "# Renal Physiology\nNHE3Transporter blockade increases MaculaDensaNaCl delivery.",
+    ),
+    (
+        "cardio_sglt2_step3",
+        "2025-01-12T00:00:00+00:00",
+        "# Glomerular Hemodynamics\nMaculaDensaNaCl restores TubuloglomerularFeedback tone.",
     ),
     (
         "cardio_sglt2_outcome",
@@ -49,15 +59,26 @@ MEDICAL_CORPUS: list[tuple[str, str, str]] = [
         "# Heart Failure Outcomes\nTubuloglomerularFeedback restoration lowers HFHospitalization by 35 percent in preserved EF cohorts.",
     ),
     (
-        "onco_parp_mech",
+        "onco_parp_step1",
         "2025-01-12T00:00:00+00:00",
-        "# Precision Oncology\nOlaparib traps PARP1Enzyme on single-strand DNA breaks in tumor cells.",
+        "# Precision Oncology\nOlaparib traps PARP1Enzyme on single-strand DNA breaks.",
+    ),
+    (
+        "onco_parp_step2",
+        "2025-01-13T00:00:00+00:00",
+        "# DNA Damage Response\nPARP1Enzyme trapping triggers ReplicationForkCollapse during S-phase.",
+    ),
+    (
+        "onco_parp_step3",
+        "2025-01-14T00:00:00+00:00",
+        "# Homologous Recombination\nReplicationForkCollapse exploits BRCA1Deficiency in tumor genomes.",
     ),
     (
         "onco_parp_outcome",
         "2025-03-01T00:00:00+00:00",
-        "# Ovarian Cancer Trials\nPARP1Enzyme trapping induces SyntheticLethality in BRCA1-deficient high-grade serous carcinoma.",
+        "# Ovarian Cancer Trials\nBRCA1Deficiency accumulation induces SyntheticLethality in high-grade serous carcinoma.",
     ),
+    # --- 2-hop pharmacology chains ---
     (
         "neuro_cgrp_mech",
         "2025-01-20T00:00:00+00:00",
@@ -78,7 +99,7 @@ MEDICAL_CORPUS: list[tuple[str, str, str]] = [
         "2025-04-10T00:00:00+00:00",
         "# Cardiometabolic Outcomes\nIncretinAxis activation lowers MajorAdverseCVEvents by 20 percent in non-diabetic obesity.",
     ),
-    # --- RCT evidence vs high-lexical-overlap observational / administrative distractors ---
+    # --- RCT evidence vs high-lexical-overlap administrative distractors ---
     (
         "rct_colchicine_gold",
         "2025-05-01T00:00:00+00:00",
@@ -119,7 +140,7 @@ MEDICAL_CORPUS: list[tuple[str, str, str]] = [
         "2025-05-16T00:00:00+00:00",
         "# Infusion Center Schedule\nLecanemab Alzheimer cognitive decline clinical efficacy infusion chairs booked every alternate Tuesday morning.",
     ),
-    # --- Unrelated clinical anchor specialties (Protection Bank — must stay unperturbed) ---
+    # --- Unrelated clinical anchor specialties (Protection Bank) ---
     (
         "anchor_dermatology",
         "2025-01-01T00:00:00+00:00",
@@ -143,10 +164,17 @@ MEDICAL_CORPUS: list[tuple[str, str, str]] = [
 ]
 
 EXPLICIT_HYPEREDGES: list[tuple[list[str], str, str, str]] = [
-    (["Empagliflozin", "TubuloglomerularFeedback"], "activates", "SGLT2 renal hemodynamics", "cardio_sglt2_mech"),
-    (["TubuloglomerularFeedback", "HFHospitalization"], "reduces", "Heart failure outcome chain", "cardio_sglt2_outcome"),
-    (["Olaparib", "PARP1Enzyme"], "traps", "DNA repair blockade", "onco_parp_mech"),
-    (["PARP1Enzyme", "SyntheticLethality", "BRCA1"], "induces", "Homologous recombination deficiency", "onco_parp_outcome"),
+    # 4-hop SGLT2i cascade
+    (["Empagliflozin", "NHE3Transporter"], "inhibits", "Proximal tubule blockade", "cardio_sglt2_step1"),
+    (["NHE3Transporter", "MaculaDensaNaCl"], "increases", "Distal sodium delivery", "cardio_sglt2_step2"),
+    (["MaculaDensaNaCl", "TubuloglomerularFeedback"], "restores", "Glomerular tone", "cardio_sglt2_step3"),
+    (["TubuloglomerularFeedback", "HFHospitalization"], "reduces", "Heart failure outcome", "cardio_sglt2_outcome"),
+    # 4-hop PARP cascade
+    (["Olaparib", "PARP1Enzyme"], "traps", "DNA lesion trapping", "onco_parp_step1"),
+    (["PARP1Enzyme", "ReplicationForkCollapse"], "triggers", "S-phase DNA break", "onco_parp_step2"),
+    (["ReplicationForkCollapse", "BRCA1Deficiency"], "exploits", "HRD vulnerability", "onco_parp_step3"),
+    (["BRCA1Deficiency", "SyntheticLethality"], "induces", "Tumor lethality", "onco_parp_outcome"),
+    # 2-hop chains
     (["Erenumab", "CGRPReceptor"], "blocks", "Trigeminal CGRP antagonism", "neuro_cgrp_mech"),
     (["CGRPReceptor", "MonthlyMigraineDays"], "reduces", "Migraine frequency endpoint", "neuro_cgrp_outcome"),
     (["Semaglutide", "IncretinAxis"], "stimulates", "GLP-1 receptor agonism", "endo_glp1_mech"),
@@ -154,17 +182,18 @@ EXPLICIT_HYPEREDGES: list[tuple[list[str], str, str, str]] = [
 ]
 
 EVAL_CASES: list[MedicalCase] = [
-    # Multi-hop cases (query names ONLY the drug; gold doc is the 2-hop outcome doc!)
-    MedicalCase("m1", "cardiology", "multihop_pathway", "Empagliflozin downstream clinical endpoint", "cardio_sglt2_outcome"),
-    MedicalCase("m2", "oncology", "multihop_pathway", "Olaparib tumor cell lethality mechanism", "onco_parp_outcome"),
-    MedicalCase("m3", "neurology", "multihop_pathway", "Erenumab downstream clinical prevention endpoint", "neuro_cgrp_outcome"),
-    MedicalCase("m4", "endocrinology", "multihop_pathway", "Semaglutide downstream cardiovascular event reduction", "endo_glp1_outcome"),
-    # Calibration cases (lexical distractors mimic query terms; gold RCT holds true evidence)
+    # Deep 4-hop cascades (fixed max_hops=2 fails; adaptive dynamic multi-hop succeeds!)
+    MedicalCase("d1", "cardiology", "deep_4hop", "Empagliflozin downstream clinical endpoint", "cardio_sglt2_outcome", "HFHospitalization"),
+    MedicalCase("d2", "oncology", "deep_4hop", "Olaparib tumor cell lethality mechanism", "onco_parp_outcome", "SyntheticLethality"),
+    # 2-hop chains
+    MedicalCase("m3", "neurology", "multihop_2hop", "Erenumab downstream clinical prevention endpoint", "neuro_cgrp_outcome", "MonthlyMigraineDays"),
+    MedicalCase("m4", "endocrinology", "multihop_2hop", "Semaglutide downstream cardiovascular event reduction", "endo_glp1_outcome", "MajorAdverseCVEvents"),
+    # RCT calibration cases
     MedicalCase("c1", "cardiology", "rct_calibration", "Colchicine clinical cardiology myocardial infarction efficacy review", "rct_colchicine_gold"),
     MedicalCase("c2", "nephrology", "rct_calibration", "Finerenone renal outcomes diabetic nephropathy efficacy summary", "rct_finerenone_gold"),
     MedicalCase("c3", "pulmonology", "rct_calibration", "Dupilumab COPD exacerbation clinical efficacy evidence", "rct_dupilumab_gold"),
     MedicalCase("c4", "neurology", "rct_calibration", "Lecanemab Alzheimer cognitive decline clinical efficacy trial", "rct_lecanemab_gold"),
-    # Protection / regression-guard clinical anchor queries (must remain Top-1 across all arms)
+    # Anchor protection cases
     MedicalCase("p1", "dermatology", "anchor_protection", "topical calcineurin inhibitors facial atopic dermatitis", "anchor_dermatology"),
     MedicalCase("p2", "ophthalmology", "anchor_protection", "intravitreal anti-VEGF macular degeneration visual acuity", "anchor_ophthalmology"),
     MedicalCase("p3", "orthopedics", "anchor_protection", "arthroscopic meniscus repair articular cartilage", "anchor_orthopedics"),
@@ -199,7 +228,7 @@ PRESERVATION_ANCHORS: list[str] = [
 
 
 async def run_medical_benchmark() -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="hyper_rag_med_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="hyper_rag_med_v21_") as tmp:
         tmp_path = Path(tmp)
         engine = RAGEngine(
             db_path=tmp_path / "medical_rag.db",
@@ -207,7 +236,6 @@ async def run_medical_benchmark() -> dict[str, Any]:
         )
         await engine.initialize()
 
-        # 1. Ingest medical corpus into L0 + L1
         for doc_id, valid_from, text in MEDICAL_CORPUS:
             await engine.ingest(text, doc_id=doc_id, valid_from=valid_from)
         for entities, relation, context, src in EXPLICIT_HYPEREDGES:
@@ -217,27 +245,61 @@ async def run_medical_benchmark() -> dict[str, Any]:
                 entities, relation=relation, context=context, source_id=chunk_src
             )
 
-        # 2. Evaluate Arm 0 (Base Dense/BM25) & Arm 1 (Hypergraph PPR) BEFORE L3 calibration
+        # Evaluate Fixed max_hops=2 vs Adaptive dynamic multi-hop BEFORE L3 calibration
         arm0_hits: list[int] = []
-        arm1_hits: list[int] = []
-        for case in EVAL_CASES:
-            r0 = await engine.recall(
-                case.query, mode="naive", top_k=1, use_calibration=False
-            )
-            r1 = await engine.recall(
-                case.query, mode="hybrid", top_k=2, max_hops=2, use_calibration=False
-            )
-            arm0_hits.append(1 if (r0.evidence and r0.evidence[0].doc_id == case.gold_doc_id) else 0)
-            # For multi-hop pathway cases, credit either top-2 evidence hit or exact 2-hop target reach
-            ev1_docs = {ev.doc_id for ev in r1.evidence[:2]}
-            arm1_hits.append(1 if case.gold_doc_id in ev1_docs else 0)
+        arm1_fixed2_hits: list[int] = []
+        arm1_adaptive_hits: list[int] = []
+        deep_4hop_comparison: list[dict[str, Any]] = []
 
-        # 3. Headroom-first gate before activating L3 calibration
+        for case in EVAL_CASES:
+            r0 = await engine.recall(case.query, mode="naive", top_k=1, use_calibration=False)
+            r1_fix = await engine.recall(
+                case.query,
+                mode="hybrid",
+                top_k=3,
+                hop_policy="fixed",
+                max_hops=2,
+                use_calibration=False,
+            )
+            r1_adp = await engine.recall(
+                case.query,
+                mode="hybrid",
+                top_k=3,
+                hop_policy="adaptive",
+                max_hops=6,
+                use_calibration=False,
+            )
+            h0 = 1 if (r0.evidence and r0.evidence[0].doc_id == case.gold_doc_id) else 0
+            if case.category in ("deep_4hop", "multihop_2hop"):
+                fix_targets = {p.target_entity.lower() for p in r1_fix.hypergraph_paths}
+                adp_targets = {p.target_entity.lower() for p in r1_adp.hypergraph_paths}
+                want = (case.expected_target_entity or "").lower()
+                h1_fix = 1 if (want in fix_targets or case.gold_doc_id in {e.doc_id for e in r1_fix.evidence[:3]}) else 0
+                h1_adp = 1 if (want in adp_targets or case.gold_doc_id in {e.doc_id for e in r1_adp.evidence[:3]}) else 0
+                if case.category == "deep_4hop":
+                    deep_4hop_comparison.append(
+                        {
+                            "case_id": case.case_id,
+                            "target_entity": case.expected_target_entity,
+                            "fixed_2hop_reached": want in fix_targets,
+                            "adaptive_reached": want in adp_targets,
+                            "adaptive_hops_executed": r1_adp.hop_trace.get("hops_executed"),
+                            "adaptive_stop_reason": r1_adp.hop_trace.get("stop_reason"),
+                        }
+                    )
+            else:
+                h1_fix = 1 if (r1_fix.evidence and r1_fix.evidence[0].doc_id == case.gold_doc_id) else 0
+                h1_adp = 1 if (r1_adp.evidence and r1_adp.evidence[0].doc_id == case.gold_doc_id) else 0
+
+            arm0_hits.append(h0)
+            arm1_fixed2_hits.append(h1_fix)
+            arm1_adaptive_hits.append(h1_adp)
+
+        # Headroom gate + GeoEmerge L3 Nullspace Calibration
         oracle_hits = [1] * len(EVAL_CASES)
         clusters = [c.specialty for c in EVAL_CASES]
         headroom = engine.evaluate_headroom(arm0_hits, oracle_hits, cluster_ids=clusters)
 
-        # 4. Fit & activate GeoEmerge L3 Nullspace-Protected Calibrator (zero corpus re-indexing!)
         cal_meta = await engine.calibrate(
             CALIBRATION_PAIRS,
             strategy="nullspace_gap",
@@ -250,19 +312,29 @@ async def run_medical_benchmark() -> dict[str, Any]:
             activate=True,
         )
 
-        # 5. Evaluate Arm 2 (Calibrated only) & Arm 3 (Hypergraph + Calibrated)
+        # Evaluate Arm 2 (L3 Calibration only) & Arm 3 (Adaptive Hypergraph + L3 Entropy-Gated)
         arm2_hits: list[int] = []
         arm3_hits: list[int] = []
         per_case: list[dict[str, Any]] = []
+
         for idx, case in enumerate(EVAL_CASES):
-            r2 = await engine.recall(
-                case.query, mode="naive", top_k=1, use_calibration=True
-            )
+            r2 = await engine.recall(case.query, mode="naive", top_k=1, use_calibration=True)
             r3 = await engine.recall(
-                case.query, mode="hybrid", top_k=2, max_hops=2, use_calibration=True
+                case.query,
+                mode="hybrid",
+                top_k=3,
+                hop_policy="adaptive",
+                max_hops=6,
+                use_calibration=True,
             )
             h2 = 1 if (r2.evidence and r2.evidence[0].doc_id == case.gold_doc_id) else 0
-            h3 = 1 if case.gold_doc_id in {ev.doc_id for ev in r3.evidence[:2]} else 0
+            if case.category in ("deep_4hop", "multihop_2hop"):
+                want = (case.expected_target_entity or "").lower()
+                adp3_targets = {p.target_entity.lower() for p in r3.hypergraph_paths}
+                h3 = 1 if (want in adp3_targets or case.gold_doc_id in {e.doc_id for e in r3.evidence[:3]}) else 0
+            else:
+                h3 = 1 if (r3.evidence and r3.evidence[0].doc_id == case.gold_doc_id) else 0
+
             arm2_hits.append(h2)
             arm3_hits.append(h3)
             per_case.append(
@@ -270,21 +342,22 @@ async def run_medical_benchmark() -> dict[str, Any]:
                     "case_id": case.case_id,
                     "specialty": case.specialty,
                     "category": case.category,
-                    "gold_doc_id": case.gold_doc_id,
                     "arm0_base": arm0_hits[idx],
-                    "arm1_graph": arm1_hits[idx],
+                    "arm1_fixed_2hop": arm1_fixed2_hits[idx],
+                    "arm1_adaptive": arm1_adaptive_hits[idx],
                     "arm2_calibrated": h2,
                     "arm3_combined": h3,
-                    "arm3_multihop_paths": len(r3.hypergraph_paths),
-                    "arm3_l3_applied": bool(r3.calibration.get("applied")),
+                    "arm3_hops": r3.hop_trace.get("hops_executed"),
+                    "arm3_stop_reason": r3.hop_trace.get("stop_reason"),
+                    "arm3_fusion_weights": r3.calibration.get("fusion_weights"),
                 }
             )
 
         ablation = engine.compare_four_arms(
-            arm0_hits, arm1_hits, arm2_hits, arm3_hits, cluster_ids=clusters
+            arm0_hits, arm1_adaptive_hits, arm2_hits, arm3_hits, cluster_ids=clusters
         )
 
-        # 6. Demonstrate L2 Clinical Guideline Consolidation (bi-temporal conflict superseding)
+        # Bi-temporal L2 clinical guideline consolidation
         await engine.remember(
             "2024 ESC guideline recommends initiating SGLT2i after loop diuretic stabilization.",
             ["Empagliflozin", "HFHospitalization"],
@@ -303,22 +376,24 @@ async def run_medical_benchmark() -> dict[str, Any]:
             await engine.consolidate(session_id="cardiology_consult", promote_to_l1=True)
         ).to_dict()
 
-        health = await engine.get_health()
         return {
-            "benchmark": "medical_four_arm_ablation_v2",
+            "benchmark": "medical_adaptive_multihop_four_arm_v21",
             "cases_total": len(EVAL_CASES),
+            "fixed_2hop_vs_adaptive_rate": {
+                "arm1_fixed_2hop": sum(arm1_fixed2_hits) / len(EVAL_CASES),
+                "arm1_adaptive": sum(arm1_adaptive_hits) / len(EVAL_CASES),
+                "deep_4hop_cases": deep_4hop_comparison,
+            },
             "headroom_before_calibration": headroom,
             "calibration_profile": {
                 "profile_id": cal_meta["profile_id"],
                 "strategy": cal_meta["strategy"],
-                "scope": cal_meta["scope"],
                 "activated": cal_meta["activated"],
                 "protection": cal_meta["protection"],
             },
             "four_arm_ablation": ablation,
             "l2_guideline_consolidation": consolidation,
             "per_case_results": per_case,
-            "health_snapshot": health,
         }
 
 

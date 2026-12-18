@@ -34,6 +34,7 @@ import numpy as np
 
 from hyperhierarchical_rag.Domain.entities import (
     ConsolidationReport,
+    DynamicHopReport,
     HyperEdge,
     HypergraphPath,
     HyperNode,
@@ -1129,6 +1130,478 @@ class SQLiteUnifiedRepository(IHypergraphRepository):
         )[:top_k_paths]
 
         return ranked_paths, ppr, discovered_sources
+
+    async def expand_hypergraph_adaptive(
+        self,
+        seed_weights: dict[str, float],
+        *,
+        query_vector: np.ndarray | None = None,
+        initial_l0_scores: list[float] | None = None,
+        safety_max_hops: int = 6,
+        damping: float = 0.85,
+        top_k_paths: int = 20,
+        as_of: str | None = None,
+        complexity_sdk: Any | None = None,
+    ) -> tuple[list[HypergraphPath], dict[str, float], set[str], DynamicHopReport]:
+        """Complexity-driven dynamic multi-hop expansion over the L1 n-ary hypergraph.
+
+        Replaces static hop budgets with data-driven stopping & frontier control:
+        1. Direct-hit early stop when L0 scores are sharply concentrated and no
+           disconnected multi-seed bridge is needed.
+        2. Hub-penalized structure-semantic joint flow pruning (adaptive beam width
+           shrinks automatically when local branching complexity explodes).
+        3. Incremental hop-by-hop bipartite PPR + diffusion entropy + subspace
+           novelty / spectral effective-rank gain + seed-bridge tracking.
+        """
+        if not seed_weights:
+            empty_report = DynamicHopReport(
+                policy="adaptive",
+                hops_executed=0,
+                safety_max_hops=safety_max_hops,
+                stop_reason="no_seeds",
+            )
+            return [], {}, set(), empty_report
+
+        with self._get_conn() as conn:
+            node_rows = conn.execute("SELECT * FROM nodes").fetchall()
+            edge_rows = conn.execute("SELECT * FROM edges").fetchall()
+
+        nodes_by_id = {
+            r["id"]: self._row_to_node(r)
+            for r in node_rows
+            if _is_temporally_valid(r["valid_from"], r["valid_until"], as_of)
+        }
+        edges_by_id = {
+            r["id"]: self._row_to_edge(r)
+            for r in edge_rows
+            if _is_temporally_valid(r["valid_from"], r["valid_until"], as_of)
+        }
+
+        node_to_edges: dict[str, list[str]] = {}
+        edge_to_nodes: dict[str, list[str]] = {}
+        for eid, edge in edges_by_id.items():
+            members = [nid for nid in edge.node_ids if nid in nodes_by_id]
+            if len(members) < 2:
+                continue
+            edge_to_nodes[eid] = members
+            for nid in members:
+                node_to_edges.setdefault(nid, []).append(eid)
+
+        valid_seeds = {nid: max(w, 1e-4) for nid, w in seed_weights.items() if nid in nodes_by_id}
+        if not valid_seeds:
+            empty_report = DynamicHopReport(
+                policy="adaptive",
+                hops_executed=0,
+                safety_max_hops=safety_max_hops,
+                stop_reason="no_valid_seeds",
+            )
+            return [], {}, set(), empty_report
+
+        # Resolve complexity policy from GeoEmerge-RAG v0.3.0 SDK when available
+        policy = (
+            complexity_sdk.AdaptiveHopPolicy(safety_max_hops=max(1, safety_max_hops))
+            if complexity_sdk is not None and hasattr(complexity_sdk, "AdaptiveHopPolicy")
+            else None
+        )
+
+        # Union-Find to track whether distinct top-confidence query seeds have been bridged
+        ranked_seed_ids = sorted(valid_seeds, key=lambda sid: valid_seeds[sid], reverse=True)
+        # Only track bridge objectives among high-confidence primary seeds (top 4)
+        primary_seeds = ranked_seed_ids[:4]
+        parent: dict[str, str] = {sid: sid for sid in primary_seeds}
+        node_owner: dict[str, str] = {sid: sid for sid in primary_seeds}
+
+        def _uf_find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _uf_union(a: str, b: str) -> bool:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra == rb:
+                return False
+            parent[rb] = ra
+            return True
+
+        # Check if any primary seeds are already directly linked at hop 0
+        for sid in primary_seeds:
+            for eid in node_to_edges.get(sid, []):
+                for member in edge_to_nodes.get(eid, []):
+                    if member in parent and member != sid:
+                        _uf_union(sid, member)
+
+        def _disconnected_components() -> int:
+            if len(primary_seeds) <= 1:
+                return 0
+            return max(0, len({_uf_find(s) for s in primary_seeds}) - 1)
+
+        initial_disconnected = _disconnected_components()
+
+        # Normalize query vector for semantic frontier scoring
+        q_vec: np.ndarray | None = None
+        if query_vector is not None:
+            qv = np.asarray(query_vector, dtype=np.float64).reshape(-1)
+            qn = float(np.linalg.norm(qv))
+            if qn > 1e-12:
+                q_vec = qv / qn
+
+        # Check direct-hit early stop (Hop 0) when L0 already has sharp confidence & no bridge gap
+        initial_entropy = 1.0
+        top1_margin = 0.0
+        if complexity_sdk is not None and hasattr(complexity_sdk, "should_early_stop_direct_hit"):
+            early_stop, init_diag = complexity_sdk.should_early_stop_direct_hit(
+                initial_l0_scores,
+                disconnected_seed_pairs=initial_disconnected,
+                policy=policy,
+            )
+            initial_entropy = float(init_diag.get("initial_entropy", 1.0))
+            top1_margin = float(init_diag.get("top1_margin", 0.0))
+        else:
+            early_stop = False
+
+        total_seed = sum(valid_seeds.values())
+        teleport = {nid: w / total_seed for nid, w in valid_seeds.items()}
+        ppr: dict[str, float] = dict(teleport)
+
+        discovered_sources: set[str] = set()
+        for sid in valid_seeds:
+            src = nodes_by_id[sid].source_id
+            if src:
+                discovered_sources.add(src)
+
+        if early_stop:
+            report = DynamicHopReport(
+                policy="adaptive",
+                hops_executed=0,
+                safety_max_hops=safety_max_hops,
+                stop_reason="direct_hit_early_stop",
+                initial_entropy=initial_entropy,
+                top1_margin=top1_margin,
+                final_ppr_entropy=0.0,
+                bridges_connected=0,
+                steps=[],
+            )
+            return [], ppr, discovered_sources, report
+
+        # Node embedding cache (unit FP64 vectors)
+        node_vecs: dict[str, np.ndarray] = {}
+        for nid, node in nodes_by_id.items():
+            if node.embedding:
+                arr = np.asarray(node.embedding, dtype=np.float64).reshape(-1)
+                norm = float(np.linalg.norm(arr))
+                if norm > 1e-12:
+                    node_vecs[nid] = arr / norm
+
+        visited: set[str] = set(valid_seeds.keys())
+        frontier: dict[str, tuple[str, list[str], list[str]]] = {
+            sid: (sid, [nodes_by_id[sid].name], []) for sid in valid_seeds
+        }
+        discovered_paths: dict[str, HypergraphPath] = {}
+        steps_trace: list[dict[str, Any]] = []
+        total_bridges = 0
+        hops_executed = 0
+        stop_reason = "frontier_exhausted"
+        final_ppr_entropy = 0.0
+
+        def _ppr_entropy(dist: dict[str, float]) -> float:
+            vals = list(dist.values())
+            if complexity_sdk is not None and hasattr(complexity_sdk, "normalized_shannon_entropy"):
+                return float(
+                    complexity_sdk.normalized_shannon_entropy(vals, already_probabilities=True)
+                )
+            if len(vals) <= 1:
+                return 0.0
+            arr = np.clip(np.asarray(vals, dtype=np.float64), 0.0, None)
+            s = float(np.sum(arr))
+            if s <= 1e-15:
+                return 1.0
+            p = arr / s
+            nz = p[p > 1e-15]
+            return float(-np.sum(nz * np.log(nz)) / np.log(len(vals)))
+
+        hub_exp = policy.hub_degree_exponent if policy is not None else 0.55
+        align_w = policy.query_alignment_weight if policy is not None else 0.65
+
+        for hop in range(1, max(1, safety_max_hops) + 1):
+            # 1. Collect all unvisited neighbors from current frontier (and detect bridge touches)
+            raw_candidates: dict[str, tuple[str, list[str], list[str], float, bool]] = {}
+            bridges_this_hop = 0
+            for curr_id, (origin_id, path_names, via_rels) in frontier.items():
+                curr_owner = node_owner.get(curr_id)
+                for eid in node_to_edges.get(curr_id, []):
+                    edge = edges_by_id[eid]
+                    rel_label = edge.relation or "related_to"
+                    for nbr_id in edge_to_nodes.get(eid, []):
+                        if nbr_id == curr_id:
+                            continue
+                        # Check if touching a node owned by another seed component bridges seeds!
+                        nbr_owner = node_owner.get(nbr_id)
+                        bridged = False
+                        if curr_owner is not None and nbr_owner is not None:
+                            if _uf_union(curr_owner, nbr_owner):
+                                bridges_this_hop += 1
+                                bridged = True
+                        elif curr_owner is not None and nbr_id not in node_owner:
+                            node_owner[nbr_id] = curr_owner
+
+                        if nbr_id in visited:
+                            continue
+
+                        nbr_node = nodes_by_id[nbr_id]
+                        cand_path = [*path_names, nbr_node.name]
+                        cand_rels = [*via_rels, rel_label]
+                        prev = raw_candidates.get(nbr_id)
+                        if prev is None or edge.weight > prev[3] or (bridged and not prev[4]):
+                            raw_candidates[nbr_id] = (
+                                origin_id,
+                                cand_path,
+                                cand_rels,
+                                edge.weight,
+                                bridged,
+                            )
+
+            if not raw_candidates:
+                if bridges_this_hop > 0:
+                    hops_executed = hop
+                    total_bridges += bridges_this_hop
+                    stop_reason = (
+                        "bridge_completed"
+                        if _disconnected_components() == 0
+                        else "frontier_exhausted"
+                    )
+                    steps_trace.append(
+                        {
+                            "hop": hop,
+                            "raw_frontier_size": 0,
+                            "kept_frontier_size": 0,
+                            "branching_factor": 0.0,
+                            "ppr_entropy": round(final_ppr_entropy, 4),
+                            "ppr_l1_shift": 0.0,
+                            "novelty_gain": 0.0,
+                            "effective_rank_delta": 0.0,
+                            "mean_query_alignment": 0.0,
+                            "marginal_utility": 0.0,
+                            "disconnected_seed_pairs": _disconnected_components(),
+                            "bridges_connected_this_hop": bridges_this_hop,
+                            "decision": "stop",
+                            "reason": stop_reason,
+                        }
+                    )
+                else:
+                    stop_reason = "frontier_exhausted"
+                break
+
+            hops_executed = hop
+            prev_ppr = dict(ppr)
+            active_nodes = visited | set(raw_candidates.keys())
+
+            # 2. Incremental bipartite PPR over the active explored subgraph
+            for _ in range(4):
+                edge_mass: dict[str, float] = {}
+                for nid, score in ppr.items():
+                    if nid not in active_nodes:
+                        continue
+                    inc = [
+                        eid
+                        for eid in node_to_edges.get(nid, [])
+                        if any(m in active_nodes for m in edge_to_nodes.get(eid, []))
+                    ]
+                    if not inc:
+                        continue
+                    total_w = sum(max(edges_by_id[eid].weight, 0.05) for eid in inc)
+                    for eid in inc:
+                        share = score * (max(edges_by_id[eid].weight, 0.05) / total_w)
+                        edge_mass[eid] = edge_mass.get(eid, 0.0) + share
+
+                next_ppr: dict[str, float] = {
+                    nid: (1.0 - damping) * t_w for nid, t_w in teleport.items()
+                }
+                for eid, mass in edge_mass.items():
+                    members = [m for m in edge_to_nodes.get(eid, []) if m in active_nodes]
+                    if not members:
+                        continue
+                    per_node = damping * mass / len(members)
+                    for nid in members:
+                        next_ppr[nid] = next_ppr.get(nid, 0.0) + per_node
+                ppr = next_ppr
+
+            all_ppr_keys = set(prev_ppr.keys()) | set(ppr.keys())
+            ppr_l1_shift = float(sum(abs(ppr.get(k, 0.0) - prev_ppr.get(k, 0.0)) for k in all_ppr_keys))
+            final_ppr_entropy = _ppr_entropy(ppr)
+
+            # 3. Hub-penalized structure-semantic joint flow scoring + adaptive beam pruning
+            branching_factor = len(raw_candidates) / float(max(len(frontier), 1))
+            if complexity_sdk is not None and hasattr(complexity_sdk, "adaptive_beam_width"):
+                beam = int(complexity_sdk.adaptive_beam_width(branching_factor, policy))
+            else:
+                beam = max(3, int(round(12 / (1.0 + 0.5 * max(0.0, branching_factor - 1.5)))))
+
+            scored_cands: list[tuple[float, float, str]] = []
+            for nid, (_, _, _, edge_w, bridged) in raw_candidates.items():
+                deg = max(len(node_to_edges.get(nid, [])), 1)
+                ppr_mass = float(ppr.get(nid, 1e-4))
+                # Degree penalty suppresses generic super-hub explosion
+                structural = (ppr_mass * max(edge_w, 0.1)) / (deg**hub_exp)
+                nvec = node_vecs.get(nid)
+                if q_vec is not None and nvec is not None and nvec.shape == q_vec.shape:
+                    q_align = float(np.dot(q_vec, nvec))
+                else:
+                    q_align = 0.15
+                bridge_bonus = 1.0 if bridged else (0.6 if deg <= 2 else 0.2)
+                flow = structural * (
+                    align_w * max(0.05, q_align + 0.25) + (1.0 - align_w) * bridge_bonus
+                )
+                scored_cands.append((flow, q_align, nid))
+
+            scored_cands.sort(key=lambda item: item[0], reverse=True)
+            # Always keep bridge nodes plus top-beam highest-flow nodes
+            kept_ids: list[str] = []
+            seen_kept: set[str] = set()
+            for _, _, nid in scored_cands:
+                if raw_candidates[nid][4] and nid not in seen_kept:
+                    kept_ids.append(nid)
+                    seen_kept.add(nid)
+            for _, _, nid in scored_cands:
+                if len(kept_ids) >= beam:
+                    break
+                if nid not in seen_kept:
+                    kept_ids.append(nid)
+                    seen_kept.add(nid)
+
+            align_by_id = {nid: qa for _, qa, nid in scored_cands}
+            mean_q_align = (
+                float(np.mean([align_by_id[nid] for nid in kept_ids])) if kept_ids else 0.0
+            )
+
+            # 4. Marginal semantic novelty & spectral effective-rank gain on kept frontier
+            visited_emb_list = [node_vecs[nid] for nid in visited if nid in node_vecs]
+            frontier_emb_list = [node_vecs[nid] for nid in kept_ids if nid in node_vecs]
+            if (
+                complexity_sdk is not None
+                and hasattr(complexity_sdk, "subspace_novelty_gain")
+                and frontier_emb_list
+            ):
+                nov = complexity_sdk.subspace_novelty_gain(
+                    np.stack(visited_emb_list, axis=0) if visited_emb_list else None,
+                    np.stack(frontier_emb_list, axis=0),
+                )
+                novelty_gain = float(nov["mean_novelty"])
+                eff_rank_delta = float(nov["effective_rank_delta"])
+            else:
+                novelty_gain = 0.25 if kept_ids else 0.0
+                eff_rank_delta = 0.15 if kept_ids else 0.0
+
+            # Commit kept frontier nodes to visited set, discovered paths & evidence sources
+            next_frontier: dict[str, tuple[str, list[str], list[str]]] = {}
+            for nid in kept_ids:
+                origin_id, cand_path, cand_rels, _, _ = raw_candidates[nid]
+                visited.add(nid)
+                next_frontier[nid] = (origin_id, cand_path, cand_rels)
+                nbr_node = nodes_by_id[nid]
+                if nbr_node.source_id:
+                    discovered_sources.add(nbr_node.source_id)
+                for eid in node_to_edges.get(nid, []):
+                    esrc = edges_by_id[eid].source_id
+                    if esrc:
+                        discovered_sources.add(esrc)
+                if nid not in valid_seeds:
+                    discovered_paths[nid] = HypergraphPath(
+                        seed_entity=nodes_by_id[origin_id].name,
+                        target_entity=nbr_node.name,
+                        hops=hop,
+                        ppr_score=float(ppr.get(nid, 0.0)),
+                        via_relations=cand_rels,
+                        path_nodes=cand_path,
+                        level=nbr_node.level.value,
+                    )
+
+            # Check if newly committed frontier nodes directly connect two distinct seed components
+            for nid in kept_ids:
+                own_a = node_owner.get(nid)
+                if own_a is None:
+                    continue
+                for eid in node_to_edges.get(nid, []):
+                    for other_id in edge_to_nodes.get(eid, []):
+                        if other_id == nid or other_id not in visited:
+                            continue
+                        own_b = node_owner.get(other_id)
+                        if own_b is not None and _uf_union(own_a, own_b):
+                            bridges_this_hop += 1
+
+            total_bridges += bridges_this_hop
+            remaining_disconnected = _disconnected_components()
+
+            # Check whether kept frontier still has unvisited outgoing neighbors
+            has_next = any(
+                nbr not in visited
+                for nid in next_frontier
+                for eid in node_to_edges.get(nid, [])
+                for nbr in edge_to_nodes.get(eid, [])
+            )
+
+            # 5. Evaluate complexity-driven continue/stop rule via GeoEmerge-RAG v0.3.0 SDK
+            if complexity_sdk is not None and hasattr(complexity_sdk, "evaluate_hop_step"):
+                diag = complexity_sdk.evaluate_hop_step(
+                    hop=hop,
+                    raw_frontier_size=len(raw_candidates),
+                    kept_frontier_size=len(kept_ids),
+                    prev_frontier_size=len(frontier),
+                    ppr_entropy=final_ppr_entropy,
+                    ppr_l1_shift=ppr_l1_shift,
+                    novelty_gain=novelty_gain,
+                    effective_rank_delta=eff_rank_delta,
+                    mean_query_alignment=mean_q_align,
+                    disconnected_seed_pairs=remaining_disconnected,
+                    bridges_connected_this_hop=bridges_this_hop,
+                    has_next_candidates=has_next,
+                    policy=policy,
+                )
+                steps_trace.append(diag.to_dict())
+                decision = diag.decision
+                stop_reason = diag.reason
+            else:
+                decision = "continue" if (has_next and hop < safety_max_hops) else "stop"
+                stop_reason = "safety_max_hops_reached" if hop >= safety_max_hops else "frontier_exhausted"
+                steps_trace.append(
+                    {
+                        "hop": hop,
+                        "raw_frontier_size": len(raw_candidates),
+                        "kept_frontier_size": len(kept_ids),
+                        "branching_factor": round(branching_factor, 4),
+                        "ppr_entropy": round(final_ppr_entropy, 4),
+                        "ppr_l1_shift": round(ppr_l1_shift, 4),
+                        "decision": decision,
+                        "reason": stop_reason,
+                    }
+                )
+
+            frontier = next_frontier
+            if decision == "stop":
+                break
+
+        # Refresh final PPR scores on discovered paths
+        for nid, path_obj in discovered_paths.items():
+            path_obj.ppr_score = float(ppr.get(nid, path_obj.ppr_score))
+
+        ranked_paths = sorted(
+            discovered_paths.values(),
+            key=lambda p: (p.ppr_score, -p.hops),
+            reverse=True,
+        )[:top_k_paths]
+
+        report = DynamicHopReport(
+            policy="adaptive",
+            hops_executed=hops_executed,
+            safety_max_hops=safety_max_hops,
+            stop_reason=stop_reason,
+            initial_entropy=initial_entropy,
+            top1_margin=top1_margin,
+            final_ppr_entropy=final_ppr_entropy,
+            bridges_connected=total_bridges,
+            steps=steps_trace,
+        )
+        return ranked_paths, ppr, discovered_sources, report
 
     # ==================== L2 Working & Consolidated Memory Operations ====================
 

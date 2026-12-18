@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - fallback for mcp<2
     from mcp.server.fastmcp import Context, FastMCP  # type: ignore[attr-defined,import-not-found,no-redef]
 from pydantic import Field
 
-from hyperhierarchical_rag.engine import QueryMode, RAGEngine
+from hyperhierarchical_rag.engine import HopPolicy, QueryMode, RAGEngine
 from hyperhierarchical_rag.Infrastructure.calibration import CalibrationScope, CalibrationStrategy
 
 logger = logging.getLogger(__name__)
@@ -126,11 +126,12 @@ async def ingest(
 @mcp.tool(
     name="recall",
     description=(
-        "Retrieval-First 4-tier hybrid search combining L0 (BM25 + dense), L1 (dual-level "
-        "multi-hop hypergraph BFS + Personalized PageRank), L2 (session working & consolidated "
-        "memory), and L3 (zero-reindexing GeoEmerge low-rank calibration rerank). Returns "
-        "structured evidence and multi-hop paths for the host agent to reason over; set "
-        "synthesize=True only if an internal LLM answer is also desired."
+        "Retrieval-First 4-tier hybrid search with complexity-driven dynamic multi-hop "
+        "(hop_policy='adaptive' by default). Combines L0 (BM25 + dense), L1 (adaptive "
+        "multi-hop hypergraph BFS/PPR controlled by branching complexity, diffusion entropy, "
+        "subspace novelty, and seed bridges), L2 (session working & consolidated memory), and "
+        "L3 (zero-reindexing GeoEmerge calibration with entropy-gated fusion). Returns "
+        "structured evidence, multi-hop paths, and auditable hop_trace."
     ),
 )
 async def recall(
@@ -141,8 +142,15 @@ async def recall(
         description="Retrieval mode: hybrid (recommended), local, global, naive, mix, bypass",
     ),
     top_k: int = Field(default=8, ge=1, le=50, description="Number of evidence chunks to return"),
+    hop_policy: HopPolicy = Field(
+        default="adaptive",
+        description="Multi-hop expansion policy: 'adaptive' (complexity-driven default) or 'fixed'",
+    ),
     max_hops: int = Field(
-        default=2, ge=1, le=4, description="Maximum multi-hop depth across L1 n-ary hyperedges"
+        default=6,
+        ge=1,
+        le=10,
+        description="Safety ceiling in adaptive mode, or exact hop count in fixed mode",
     ),
     session_id: str = Field(
         default="default", description="Session identifier for L2 working memory scoping"
@@ -165,6 +173,7 @@ async def recall(
             mode=mode,
             top_k=top_k,
             max_hops=max_hops,
+            hop_policy=hop_policy,
             session_id=session_id,
             use_calibration=use_calibration,
             synthesize=synthesize,

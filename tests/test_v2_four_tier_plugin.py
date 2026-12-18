@@ -46,7 +46,7 @@ async def test_four_tier_ingest_true_multihop_ppr_and_retrieval_first(tmp_path: 
         calibration_dir=tmp_path / "cal",
     )
     init = await engine.initialize()
-    assert init["version"] == "2.0.0"
+    assert init["version"] == "2.1.0"
     assert init["mode"] == "retrieval_first"
 
     # Ingest two documents + explicitly connect a 2-hop disjoint hyperedge chain:

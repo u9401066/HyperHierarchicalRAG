@@ -29,6 +29,7 @@ async def _run_async(args: argparse.Namespace) -> dict[str, Any]:
             mode=args.mode,
             top_k=args.top_k,
             max_hops=args.max_hops,
+            hop_policy=args.hop_policy,
             session_id=args.session_id,
             synthesize=args.synthesize,
         )
@@ -52,7 +53,7 @@ async def _run_async(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="hyper-rag",
-        description="HyperHierarchicalRAG v2.0 — 4-Tier Cognitive Memory & Calibrated Hypergraph CLI",
+        description="HyperHierarchicalRAG v2.1 — 4-Tier Cognitive Memory & Adaptive Multi-Hop CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -70,7 +71,8 @@ def main(argv: list[str] | None = None) -> int:
     rec_p.add_argument("query")
     rec_p.add_argument("--mode", default="hybrid", choices=("hybrid", "local", "global", "naive", "mix", "bypass"))
     rec_p.add_argument("--top-k", type=int, default=8)
-    rec_p.add_argument("--max-hops", type=int, default=2)
+    rec_p.add_argument("--hop-policy", default="adaptive", choices=("adaptive", "fixed"))
+    rec_p.add_argument("--max-hops", type=int, default=6)
     rec_p.add_argument("--session-id", default="default")
     rec_p.add_argument("--synthesize", action="store_true")
 

@@ -32,6 +32,7 @@ import numpy as np
 from hyperhierarchical_rag.config import HyperHierarchicalConfig
 from hyperhierarchical_rag.Domain.entities import (
     ConsolidationReport,
+    DynamicHopReport,
     EvidenceItem,
     HyperEdge,
     HyperNode,
@@ -57,6 +58,7 @@ from hyperhierarchical_rag.Infrastructure.persistence.sqlite_repository import (
 logger = logging.getLogger(__name__)
 
 QueryMode = Literal["local", "global", "hybrid", "naive", "mix", "bypass"]
+HopPolicy = Literal["adaptive", "fixed"]
 LLMCallable = Callable[[str, str], Awaitable[str]]
 
 
@@ -183,7 +185,7 @@ class RAGEngine:
         cal_status = self._calibration.status(encoder_fingerprint=self._embedder.fingerprint)
         return {
             "initialized": True,
-            "version": "2.0.0",
+            "version": "2.1.0",
             "mode": "retrieval_first",
             "db_path": self._db_path,
             "embedder": {
@@ -320,26 +322,28 @@ class RAGEngine:
         *,
         mode: QueryMode = "hybrid",
         top_k: int = 8,
-        max_hops: int = 2,
+        max_hops: int = 6,
+        hop_policy: HopPolicy = "adaptive",
         session_id: str = "default",
         use_calibration: bool = True,
         calibration_scope: CalibrationScope | None = None,
         synthesize: bool = False,
         as_of: str | None = None,
     ) -> RecallResult:
-        """Execute a Retrieval-First 4-tier recall (L0 + L1 PPR + L2 Memory + L3 Calibration).
+        """Execute a Retrieval-First 4-tier recall with complexity-driven dynamic multi-hop.
 
-        Stage 1 (Invariant Candidate Recall):
+        Stage 1 (Invariant Candidate Recall + Dynamic Multi-Hop):
           - L0 FTS5 BM25 + L0 Dense cosine search (fingerprint-pinned).
-          - L1 Dual-Level seed selection (dense + keyword) + true multi-hop BFS & PPR.
+          - L1 Dual-Level seed selection + complexity-driven ``adaptive`` multi-hop BFS/PPR
+            (``max_hops`` serves as a safety ceiling; stops early on direct hits, hub diffusion
+            entropy, or information-gain saturation; continues on sparse chains or seed bridges).
+            Set ``hop_policy="fixed"`` to force a static hop budget for ablations.
           - L2 Session working & consolidated memories filtered by ``as_of``.
-          - Reciprocal Rank Fusion (RRF) merges candidates into an invariant candidate pool.
-        Stage 2 (Zero-Reindexing L3 Calibration Rerank):
-          - Applies active GeoEmerge low-rank profile (level-specific or ``rerank``) to the
-            candidate pool on-the-fly, solving the Index Invalidation Tax.
+        Stage 2 (Zero-Reindexing L3 Calibration + Entropy-Gated Fusion):
+          - Applies active GeoEmerge low-rank profile to recalled candidates on-the-fly.
+          - Dynamically weights L0, L1 multi-hop PPR, and L3 calibration via entropy gating.
         Stage 3 (Retrieval-First Bundle + Optional Synthesis):
-          - Returns structured evidence, multi-hop paths, and L2 memory context for host agents.
-          - Only calls an internal LLM when ``synthesize=True`` and an LLM is configured.
+          - Returns structured evidence, multi-hop paths, auditable ``hop_trace``, and L2 context.
         """
         if not query or not query.strip():
             raise ValueError("Query cannot be empty")
@@ -359,10 +363,16 @@ class RAGEngine:
             as_of=as_of,
         )
 
-        # ---- Stage 1B: L1 Semantic Hypergraph Multi-Hop BFS + PPR ----
+        # ---- Stage 1B: L1 Semantic Hypergraph (Adaptive Complexity-Driven or Fixed) ----
         hypergraph_paths: list[Any] = []
         ppr_chunk_boosts: dict[str, float] = {}
         seed_count = 0
+        hop_report = DynamicHopReport(
+            policy=hop_policy,
+            hops_executed=0,
+            safety_max_hops=max_hops,
+            stop_reason="bypassed_by_mode" if mode in ("naive", "bypass") else "no_seeds",
+        )
         if mode not in ("naive", "bypass"):
             target_level: NodeLevel | None = None
             if mode == "local":
@@ -370,8 +380,13 @@ class RAGEngine:
             elif mode == "global":
                 target_level = NodeLevel.GLOBAL
 
-            # Combine dense node search + lexical keyword search for accurate seed discovery
+            # Combine lexical keyword matches + high-confidence dense node matches
             seed_weights: dict[str, float] = {}
+            kw_tokens = tokenize_bilingual(query)
+            kw_nodes = await self._repo.find_by_keywords(kw_tokens, level=target_level)
+            for node in kw_nodes[:12]:
+                seed_weights[node.id] = seed_weights.get(node.id, 0.0) + 0.8
+
             dense_nodes = await self._repo.search_nodes_dense(
                 q_vec,
                 top_k=8,
@@ -379,26 +394,49 @@ class RAGEngine:
                 encoder_fingerprint=fp,
             )
             for node, sim in dense_nodes:
-                if sim > 0.05:
+                if sim >= 0.22:
                     seed_weights[node.id] = max(seed_weights.get(node.id, 0.0), float(sim))
 
-            kw_tokens = tokenize_bilingual(query)
-            kw_nodes = await self._repo.find_by_keywords(kw_tokens, level=target_level)
-            for node in kw_nodes[:12]:
-                seed_weights[node.id] = seed_weights.get(node.id, 0.0) + 0.6
+            # Fallback to top-2 dense nodes only when no strong lexical or dense seed matched
+            if not seed_weights:
+                for node, sim in dense_nodes[:2]:
+                    if sim > 0.05:
+                        seed_weights[node.id] = float(sim)
 
             seed_count = len(seed_weights)
             if seed_weights:
-                hypergraph_paths, node_ppr, discovered_sources = (
-                    await self._repo.expand_hypergraph_multihop(
-                        seed_weights,
-                        max_hops=max_hops,
-                        top_k_paths=15,
-                        as_of=as_of,
+                if hop_policy == "adaptive":
+                    l0_dense_scores = [float(s) for _, s, _ in dense_hits[:10]]
+                    hypergraph_paths, node_ppr, discovered_sources, hop_report = (
+                        await self._repo.expand_hypergraph_adaptive(
+                            seed_weights,
+                            query_vector=q_vec,
+                            initial_l0_scores=l0_dense_scores,
+                            safety_max_hops=max_hops,
+                            top_k_paths=20,
+                            as_of=as_of,
+                            complexity_sdk=self._calibration.get_complexity_sdk(),
+                        )
                     )
-                )
+                else:
+                    hypergraph_paths, node_ppr, discovered_sources = (
+                        await self._repo.expand_hypergraph_multihop(
+                            seed_weights,
+                            max_hops=max_hops,
+                            top_k_paths=20,
+                            as_of=as_of,
+                        )
+                    )
+                    max_reached = max((p.hops for p in hypergraph_paths), default=0)
+                    hop_report = DynamicHopReport(
+                        policy="fixed",
+                        hops_executed=max_reached,
+                        safety_max_hops=max_hops,
+                        stop_reason="fixed_hop_budget",
+                    )
+
                 # Map high-PPR nodes back to their L0 source chunks
-                top_node_ids = sorted(node_ppr, key=lambda nid: node_ppr[nid], reverse=True)[:20]
+                top_node_ids = sorted(node_ppr, key=lambda nid: node_ppr[nid], reverse=True)[:24]
                 top_nodes = await self._repo.get_nodes(top_node_ids)
                 for node in top_nodes:
                     if node.source_id and not node.source_id.startswith("l2_memory:"):
@@ -406,9 +444,22 @@ class RAGEngine:
                             ppr_chunk_boosts.get(node.source_id, 0.0)
                             + float(node_ppr.get(node.id, 0.0))
                         )
+                # Ensure deeper multi-hop path endpoints receive structural credit even when
+                # PPR mass decays exponentially with hop distance (e.g. 3–5 hop sparse chains)
+                for path_obj in hypergraph_paths:
+                    target_node = await self._repo.get_node_by_name(path_obj.target_entity)
+                    if (
+                        target_node is not None
+                        and target_node.source_id
+                        and not target_node.source_id.startswith("l2_memory:")
+                    ):
+                        ppr_chunk_boosts[target_node.source_id] = max(
+                            ppr_chunk_boosts.get(target_node.source_id, 0.0),
+                            float(path_obj.ppr_score) + 0.02 * path_obj.hops,
+                        )
                 for src in discovered_sources:
                     if not src.startswith("l2_memory:") and src not in ppr_chunk_boosts:
-                        ppr_chunk_boosts[src] = 0.05
+                        ppr_chunk_boosts[src] = 0.04
 
         # ---- Stage 1C: L2 Working & Consolidated Memory Recall ----
         l2_memories = await self._repo.query_memory_points(
@@ -430,25 +481,28 @@ class RAGEngine:
         relevant_memories.sort(key=lambda m: (m["relevance"], m["confidence"]), reverse=True)
         relevant_memories = relevant_memories[:10]
 
-        # ---- Stage 1D: Reciprocal Rank Fusion (RRF) across L0 BM25 + L0 Dense + L1 PPR ----
+        # ---- Stage 1D: Per-Channel Invariant Candidate Collection ----
         rrf_k = 60.0
         chunk_map: dict[str, dict[str, Any]] = {}
         vec_map: dict[str, np.ndarray] = {}
         breakdown_map: dict[str, dict[str, float]] = {}
+        l0_rrf: dict[str, float] = {}
+        l1_rrf: dict[str, float] = {}
 
         for rank_idx, (chunk, score) in enumerate(bm25_hits):
             cid = chunk["id"]
             chunk_map[cid] = chunk
             breakdown_map.setdefault(cid, {})["bm25"] = float(score)
-            breakdown_map[cid]["rrf"] = breakdown_map[cid].get("rrf", 0.0) + 1.0 / (rrf_k + rank_idx + 1)
+            l0_rrf[cid] = l0_rrf.get(cid, 0.0) + 1.0 / (rrf_k + rank_idx + 1)
 
         for rank_idx, (chunk, score, vec) in enumerate(dense_hits):
             cid = chunk["id"]
             chunk_map[cid] = chunk
             vec_map[cid] = vec
             breakdown_map.setdefault(cid, {})["dense"] = float(score)
-            breakdown_map[cid]["rrf"] = breakdown_map[cid].get("rrf", 0.0) + 1.0 / (rrf_k + rank_idx + 1)
+            l0_rrf[cid] = l0_rrf.get(cid, 0.0) + 1.0 / (rrf_k + rank_idx + 1)
 
+        ranked_ppr: list[tuple[str, float]] = []
         if ppr_chunk_boosts:
             ranked_ppr = sorted(ppr_chunk_boosts.items(), key=lambda kv: kv[1], reverse=True)[
                 :candidate_pool_k
@@ -462,9 +516,12 @@ class RAGEngine:
                 if cid not in chunk_map:
                     continue
                 breakdown_map.setdefault(cid, {})["hypergraph_ppr"] = float(ppr_val)
-                breakdown_map[cid]["rrf"] = breakdown_map[cid].get("rrf", 0.0) + 1.2 / (
-                    rrf_k + rank_idx + 1
-                )
+                l1_rrf[cid] = 1.0 / (rrf_k + rank_idx + 1)
+
+        for cid in chunk_map:
+            breakdown_map.setdefault(cid, {})["rrf"] = l0_rrf.get(cid, 0.0) + 1.2 * l1_rrf.get(
+                cid, 0.0
+            )
 
         # Fetch missing vectors for candidate pool so L3 calibration can score every candidate
         candidate_ids = sorted(
@@ -479,10 +536,13 @@ class RAGEngine:
                 await self._repo.get_chunk_vectors(missing_vec_ids, encoder_fingerprint=fp)
             )
 
-        # ---- Stage 2: L3 Parametric Calibration Reranking (Zero Full-Corpus Re-indexing!) ----
+        # ---- Stage 2: L3 Calibration Rerank + Entropy-Gated Dynamic Fusion ----
         cal_telemetry: dict[str, Any] = {"applied": False, "scope": None, "profile_id": None}
+        l3_rrf: dict[str, float] = {}
+        l3_sim_map: dict[str, float] = {}
+        l3_score_list: list[float] = []
+
         if use_calibration and candidate_ids and self._calibration.available:
-            # Choose level-specific calibration profile first, falling back to 'rerank'
             preferred_scopes: list[CalibrationScope] = []
             if calibration_scope is not None:
                 preferred_scopes.append(calibration_scope)
@@ -509,16 +569,40 @@ class RAGEngine:
                         scope=chosen_scope,
                         encoder_fingerprint=fp,
                     )
+                    l3_score_list = [float(s) for s in cal_scores[:10]]
                     for rank_pos, local_idx in enumerate(order):
                         cid = vec_cids[int(local_idx)]
                         cal_sim = float(cal_scores[rank_pos])
+                        l3_sim_map[cid] = cal_sim
+                        l3_rrf[cid] = 1.0 / (rrf_k + rank_pos + 1)
                         breakdown_map[cid]["l3_calibrated"] = cal_sim
-                        # Blend L3 calibrated geometry with invariant RRF structural score
-                        breakdown_map[cid]["final"] = (
-                            breakdown_map[cid].get("rrf", 0.0)
-                            + 1.5 / (rrf_k + rank_pos + 1)
-                            + 0.05 * cal_sim
-                        )
+
+        # Entropy-Gated Fusion dynamically balances L0, L1 multi-hop PPR, and L3 calibration
+        fusion_weights = self._calibration.compute_entropy_gated_weights(
+            l0_scores=[float(s) for _, s, _ in dense_hits[:10]],
+            l1_ppr_scores=[float(v) for _, v in ranked_ppr[:10]],
+            l3_cal_scores=l3_score_list,
+            hops_executed=hop_report.hops_executed,
+            bridges_connected=hop_report.bridges_connected,
+            ppr_entropy=(
+                hop_report.final_ppr_entropy if hop_report.hops_executed > 0 else None
+            ),
+            l3_active=bool(cal_telemetry.get("applied")),
+        )
+        cal_telemetry["fusion_weights"] = fusion_weights
+
+        w_l0 = fusion_weights["l0_weight"]
+        w_l1 = fusion_weights["l1_weight"]
+        w_l3 = fusion_weights["l3_weight"]
+
+        for cid in candidate_ids:
+            cal_bonus = 0.025 * max(0.0, l3_sim_map.get(cid, 0.0)) if cid in l3_sim_map else 0.0
+            final_val = (
+                w_l0 * l0_rrf.get(cid, 0.0)
+                + w_l1 * l1_rrf.get(cid, 0.0)
+                + w_l3 * (l3_rrf.get(cid, 0.0) + cal_bonus)
+            )
+            breakdown_map[cid]["final"] = float(final_val)
 
         # Final ranking
         scored_ids = sorted(
@@ -565,11 +649,14 @@ class RAGEngine:
             hypergraph_paths=hypergraph_paths,
             working_memory=relevant_memories,
             calibration=cal_telemetry,
+            hop_trace=hop_report.to_dict(),
             answer=answer,
             stats={
                 "bm25_candidates": len(bm25_hits),
                 "dense_candidates": len(dense_hits),
                 "l1_seed_nodes": seed_count,
+                "l1_hops_executed": hop_report.hops_executed,
+                "l1_stop_reason": hop_report.stop_reason,
                 "l1_multihop_paths": len(hypergraph_paths),
                 "l2_memories_matched": len(relevant_memories),
                 "candidate_pool_size": len(candidate_ids),
@@ -638,7 +725,8 @@ class RAGEngine:
             mode=mode,
             top_k=top_k,
             synthesize=synthesize,
-            max_hops=int(kwargs.get("max_hops", self.config.max_hypergraph_hops)),
+            max_hops=int(kwargs.get("max_hops", 6)),
+            hop_policy=kwargs.get("hop_policy", "adaptive"),
             session_id=str(kwargs.get("session_id", "default")),
             use_calibration=bool(kwargs.get("use_calibration", True)),
             as_of=kwargs.get("as_of"),
@@ -998,7 +1086,7 @@ class RAGEngine:
         cal_status = self.get_calibration_status()
         return {
             "status": "healthy" if vector_health["stale_vectors"] == 0 else "degraded_stale_vectors",
-            "version": "2.0.0",
+            "version": "2.1.0",
             "mode": "retrieval_first",
             "db_path": self._db_path,
             "embedder": {

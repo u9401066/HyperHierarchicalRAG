@@ -1,7 +1,7 @@
 [project]
 name = "hyperhierarchical-rag"
-version = "2.0.0"
-description = "Retrieval-First 4-Tier Cognitive Memory & Calibrated Hypergraph Agent Plugin (MCP + Skill + CLI)"
+version = "2.1.0"
+description = "Retrieval-First 4-Tier Cognitive Memory & Complexity-Driven Adaptive Multi-Hop Agent Plugin (MCP + Skill + CLI)"
 authors = [
     {name = "u9401066", email = "u9401066@gap.kmu.edu.tw"}
 ]

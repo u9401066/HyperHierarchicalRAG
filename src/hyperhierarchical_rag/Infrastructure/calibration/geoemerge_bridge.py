@@ -298,3 +298,50 @@ class CalibrationBridge:
                 n_bootstrap=n_bootstrap,
             )
         )
+
+    # ==================== Complexity & Entropy-Gated Primitives (v0.3.0) ====================
+
+    def get_complexity_sdk(self) -> Any | None:
+        """Return loaded GeoEmerge-RAG calibration module when v0.3.0 complexity APIs exist."""
+        if self._sdk is not None and hasattr(self._sdk, "evaluate_hop_step"):
+            return self._sdk
+        return None
+
+    def compute_entropy_gated_weights(
+        self,
+        l0_scores: Sequence[float],
+        l1_ppr_scores: Sequence[float],
+        l3_cal_scores: Sequence[float],
+        *,
+        hops_executed: int = 0,
+        bridges_connected: int = 0,
+        ppr_entropy: float | None = None,
+        l3_active: bool = False,
+    ) -> dict[str, float]:
+        """Delegate entropy-gated channel fusion weights to GeoEmerge-RAG v0.3.0 SDK."""
+        sdk = self.get_complexity_sdk()
+        if sdk is not None:
+            return dict(
+                sdk.compute_entropy_gated_weights(
+                    l0_scores,
+                    l1_ppr_scores,
+                    l3_cal_scores,
+                    hops_executed=hops_executed,
+                    bridges_connected=bridges_connected,
+                    ppr_entropy=ppr_entropy,
+                    l3_active=l3_active,
+                )
+            )
+        # Lightweight deterministic fallback when GeoEmerge-RAG SDK is not co-installed
+        w_l0 = 1.0
+        w_l1 = (1.1 + 0.35 * min(hops_executed, 4)) if l1_ppr_scores else 0.0
+        w_l3 = (1.3 if hops_executed <= 1 else 0.85) if (l3_active and l3_cal_scores) else 0.0
+        total = max(w_l0 + w_l1 + w_l3, 1e-9)
+        return {
+            "l0_weight": round(w_l0 / total, 4),
+            "l1_weight": round(w_l1 / total, 4),
+            "l3_weight": round(w_l3 / total, 4),
+            "l0_entropy": 1.0,
+            "l1_entropy": float(ppr_entropy) if ppr_entropy is not None else 1.0,
+            "l3_entropy": 1.0,
+        }

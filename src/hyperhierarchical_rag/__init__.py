@@ -10,12 +10,13 @@ Combines:
 Packaged as a Retrieval-First MCP Server, CLI, and Agent Skill plugin.
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __author__ = "u9401066"
 
 from hyperhierarchical_rag.config import HyperHierarchicalConfig, get_config
 from hyperhierarchical_rag.Domain.entities import (
     ConsolidationReport,
+    DynamicHopReport,
     EpisodicChunk,
     EvidenceItem,
     HyperEdge,
@@ -39,6 +40,7 @@ __all__ = [
     "TieredMemoryPoint",
     "EvidenceItem",
     "HypergraphPath",
+    "DynamicHopReport",
     "RecallResult",
     "ConsolidationReport",
 ]

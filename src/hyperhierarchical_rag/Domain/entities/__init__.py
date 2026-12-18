@@ -4,6 +4,7 @@ from hyperhierarchical_rag.Domain.entities.hyper_edge import HyperEdge
 from hyperhierarchical_rag.Domain.entities.hyper_node import HyperNode, NodeLevel
 from hyperhierarchical_rag.Domain.entities.memory_tiers import (
     ConsolidationReport,
+    DynamicHopReport,
     EpisodicChunk,
     EvidenceItem,
     HypergraphPath,
@@ -21,6 +22,7 @@ __all__ = [
     "TieredMemoryPoint",
     "EvidenceItem",
     "HypergraphPath",
+    "DynamicHopReport",
     "RecallResult",
     "ConsolidationReport",
 ]

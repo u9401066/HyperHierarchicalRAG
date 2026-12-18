@@ -136,6 +136,34 @@ class HypergraphPath:
 
 
 @dataclass
+class DynamicHopReport:
+    """Auditable trace of complexity-driven dynamic multi-hop hypergraph expansion."""
+
+    policy: Literal["adaptive", "fixed"]
+    hops_executed: int
+    safety_max_hops: int
+    stop_reason: str
+    initial_entropy: float = 1.0
+    top1_margin: float = 0.0
+    final_ppr_entropy: float = 1.0
+    bridges_connected: int = 0
+    steps: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "policy": self.policy,
+            "hops_executed": self.hops_executed,
+            "safety_max_hops": self.safety_max_hops,
+            "stop_reason": self.stop_reason,
+            "initial_entropy": round(self.initial_entropy, 4),
+            "top1_margin": round(self.top1_margin, 4),
+            "final_ppr_entropy": round(self.final_ppr_entropy, 4),
+            "bridges_connected": self.bridges_connected,
+            "steps": self.steps,
+        }
+
+
+@dataclass
 class RecallResult:
     """Retrieval-First evidence bundle for host AI agents (with optional synthesis)."""
 
@@ -146,6 +174,7 @@ class RecallResult:
     hypergraph_paths: list[HypergraphPath] = field(default_factory=list)
     working_memory: list[dict[str, Any]] = field(default_factory=list)
     calibration: dict[str, Any] = field(default_factory=dict)
+    hop_trace: dict[str, Any] = field(default_factory=dict)
     answer: str | None = None
     stats: dict[str, Any] = field(default_factory=dict)
 
@@ -158,6 +187,7 @@ class RecallResult:
             "hypergraph_paths": [path.to_dict() for path in self.hypergraph_paths],
             "working_memory": self.working_memory,
             "calibration": self.calibration,
+            "hop_trace": self.hop_trace,
             "answer": self.answer,
             "stats": self.stats,
         }

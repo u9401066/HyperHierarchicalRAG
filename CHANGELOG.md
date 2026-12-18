@@ -5,6 +5,24 @@
 格式基於 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.0.0/)，
 專案遵循 [語義化版本](https://semver.org/lang/zh-TW/)。
 
+## [2.1.0] - 2026-12-18
+
+### Added
+
+- **複雜度驅動動態多跳擴展（Complexity-Driven Dynamic Multi-Hop）**
+  - `SQLiteUnifiedRepository.expand_hypergraph_adaptive()`：以局部圖分枝複雜度、度數懲罰聯合流自適應束寬（Hub-Penalized Adaptive Beam）、增量 PPR 擴散熵、子空間新穎度與譜有效秩增量（透過 `GeoEmerge-RAG` v0.3.0 `src.calibration.complexity`）、以及未連通多種子橋接追蹤（Union-Find Bridge Seeking）取代靜態 `max_hops` 預算。
+  - 新增 `DynamicHopReport` 與 `RecallResult.hop_trace`，每筆查詢完整記錄 `hops_executed`、`stop_reason` 與每跳複雜度診斷。
+  - 預設 `hop_policy="adaptive"`（`max_hops=6` 作為安全護欄），同步支援 `hop_policy="fixed"` 供消融對照，並開放至 MCP `recall`、`hyper-rag recall` 與 `SKILL.md`。
+- **熵門控 L1 × L3 動態融合（Entropy-Gated Fusion）**
+  - 依據各通道濃度（`1 - entropy`）與實測跳深／橋接狀態動態調整 L0、L1 超圖 PPR 與 L3 GeoEmerge 校準權重，解決 v2.0.0 靜態加權下深層多跳與單跳精排互相干擾的問題。
+- **升級醫療多拓撲基準與測試**
+  - `examples/medical_four_arm_benchmark.py` 加入 4 跳深層藥理因果鏈（`adaptive` 2/2 抵達 vs 固定 2-hop 0/2），Arm 3 綜合準確率由 75.0% 提升至 **83.33%**（`+50.0pp` vs Base、`+16.67pp` vs Graph-only）。
+  - 新增 `tests/test_v21_dynamic_multihop.py`（涵蓋 4 跳稀疏鏈、跨種子橋接、超級樞紐剪枝與熵門控融合）。
+
+### Fixed
+
+- 收緊 `RAGEngine.recall()` 的 L1 種子節點相似度門檻（`>= 0.22`，避免低雜訊餘弦分數污染種子並掩蓋多跳橋接目標）。
+
 ## [2.0.0] - 2026-12-11
 
 ### Added
